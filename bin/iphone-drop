@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""把原文件传到已配对的测试 iPhone，打开系统分享面板。"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+HOME = Path.home() / 'Library/Application Support/iphone-drop'
+FORMATS = {'png', 'jpg', 'jpeg', 'heic', 'gif', 'mov', 'mp4', 'pdf'}
+
+
+class DropError(RuntimeError):
+    pass
+
+
+def xcode(*args):
+    p = subprocess.run(['xcrun', 'devicectl', *args, '--quiet', '--json-output', '-'],
+                       capture_output=True, text=True)
+    if p.returncode:
+        raise DropError(p.stderr.strip()[:600] or '设备命令失败，请检查配对、解锁和开发者模式')
+    return json.loads(p.stdout)['result']
+
+
+def choose(devices, explicit):
+    if explicit:
+        return explicit
+    wired = [d['identifier'] for d in devices if d['hardwareProperties']['deviceType'] == 'iPhone'
+             and d['connectionProperties'].get('transportType') == 'wired'
+             and d['connectionProperties'].get('pairingState') == 'paired']
+    if len(wired) != 1:
+        raise DropError('请用 USB 连接并信任一台 iPhone，或设置 IPHONE_DROP_DEVICE 指定测试机')
+    return wired[0]
+
+
+def validate(paths, index):
+    if index not in ('all', 'list') and not re.fullmatch('[1-9][0-9]*', index):
+        raise DropError('请选择 all、list 或从 1 开始的序号')
+    if paths and index.isdigit() and int(index) > len(paths):
+        raise DropError('序号超出本次文件数量')
+    for p in paths:
+        if not p.is_file() or not p.stat().st_size or p.suffix.lower()[1:] not in FORMATS:
+            raise DropError('请提供有效的 PNG、JPEG、HEIC、GIF、MOV、MP4 或 PDF 文件')
+
+
+def stage(paths, folder):
+    folder.mkdir()
+    for n, src in enumerate(paths, 1):
+        dst = folder / (str(n).zfill(4) + src.suffix.lower())
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copyfile(src, dst)
+
+
+def digest(path):
+    sha = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            sha.update(chunk)
+    return sha.digest()
+
+
+def matches(r, batch, rid):
+    return r.get('batch') == batch and r.get('request') == rid
+
+
+class Phone:
+    def __init__(self, device, bundle):
+        self.device = device
+        self.domain = ['--domain-type', 'appDataContainer', '--domain-identifier', bundle]
+        self.bundle = bundle
+
+    def copy(self, direction, src, dest):
+        return xcode('device', 'copy', direction, '--device', self.device, *self.domain,
+                     '--source', str(src), '--destination', str(dest))
+
+    def receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'receipt.json'
+            self.copy('from', 'Documents/receipt.json', file)
+            return json.loads(file.read_text())
+
+    def present(self, batch, mode):
+        rid = str(uuid.uuid4())
+        # -- 后的参数属于直送，不会被 devicectl 当作自身选项。
+        p = subprocess.run(['xcrun', 'devicectl', 'device', 'process', 'launch', '--quiet',
+                            '--device', self.device, '--terminate-existing', self.bundle,
+                            '--', '--set', batch, mode, rid], capture_output=True, text=True)
+        if p.returncode:
+            raise DropError(p.stderr.strip()[:600] or '启动失败，请解锁测试机')
+        deadline = time.monotonic() + 12
+        last = ''
+        while time.monotonic() < deadline:
+            try:
+                result = self.receipt()
+                if matches(result, batch, rid):
+                    return result
+            except (DropError, OSError, ValueError) as error:
+                last = str(error)
+            time.sleep(.12)
+        raise DropError(f'未确认结果，请先执行 status，避免重复请求。请求编号 {rid} {last}')
+
+
+def parse():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json', action='store_true', help='只向标准输出写入 JSON')
+    sub = parser.add_subparsers(dest='action', required=True)
+    send = sub.add_parser('send', help='传入本地文件，默认分享整组')
+    send.add_argument('paths', type=Path, nargs='+', metavar='文件')
+    send.add_argument('--show', default='all', help='all、list 或序号')
+    send.add_argument('--verify', action='store_true', help='从手机读回本批次并逐项校验')
+    show = sub.add_parser('show', help='重用手机上已有的批次')
+    show.add_argument('index', help='all、list 或序号')
+    show.add_argument('--batch', type=uuid.UUID, help='批次编号')
+    sub.add_parser('status', help='只读最后一次回执')
+    remove = sub.add_parser('discard', help='只清理指定批次在直送中的副本')
+    remove.add_argument('batch', type=uuid.UUID)
+    install = sub.add_parser('install', help='安装本地签名构建')
+    install.add_argument('path', type=Path)
+    return parser.parse_args()
+
+
+def execute(args):
+    t0 = time.monotonic()
+    index = getattr(args, 'show', getattr(args, 'index', 'list'))
+    paths = [p.resolve() for p in getattr(args, 'paths', [])]
+    validate(paths, index)
+    explicit = os.getenv('IPHONE_DROP_DEVICE')
+    device = choose([] if explicit else xcode('list', 'devices')['devices'], explicit)
+    state = HOME / hashlib.sha256(device.encode()).hexdigest()[:24]
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    config = state / 'bundle'
+    if args.action == 'install':
+        bundle = plistlib.loads((args.path / 'Info.plist').read_bytes())['CFBundleIdentifier']
+        xcode('device', 'install', 'app', '--device', device, str(args.path.resolve()))
+        config.write_text(bundle)
+        return {'state': 'installed'}
+    bundle = os.getenv('IPHONE_DROP_BUNDLE') or (config.read_text().strip() if config.exists() else '')
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.-]+', bundle):
+        raise DropError('请先执行 ./install.sh，或用 IPHONE_DROP_BUNDLE 指定已安装的直送')
+    phone = Phone(device, bundle)
+    current = state / (bundle + '.current')
+    if args.action == 'status':
+        return phone.receipt()
+    extra = {}
+    if args.action == 'send':
+        batch = str(uuid.uuid4())
+        sizes = [p.stat().st_size for p in paths]
+        if not args.json:
+            print(f'正在直送 {len(paths)} 个文件 · {sum(sizes)/1e6:.2f} MB', flush=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / batch
+            stage(paths, folder)
+            before = time.monotonic()
+            try:
+                phone.copy('to', folder, 'Documents/' + batch)
+                extra['copy_seconds'] = round(time.monotonic() - before, 3)
+                if args.verify:
+                    back = Path(tmp) / 'back'
+                    phone.copy('from', 'Documents/' + batch, back)
+                    for item in folder.iterdir():
+                        if digest(item) != digest(back / item.name):
+                            raise DropError('文件回读不一致，停止分享')
+                    extra['verified'] = True
+            except (DropError, OSError) as error:
+                raise DropError(f'批次 {batch} 传输或校验失败。{error}') from error
+        current.write_text(batch)
+    elif args.action == 'discard':
+        batch, index = str(args.batch), 'discard'
+    elif args.batch:
+        batch = str(args.batch)
+    elif current.exists():
+        batch = str(uuid.UUID(current.read_text().strip()))
+    else:
+        raise DropError('请先用 send 发送一批，或用 --batch 指定批次')
+    result = phone.present(batch, index)
+    expected = {'discard': 'discarded', 'list': 'ready'}.get(index, 'presented')
+    if result.get('state') != expected:
+        raise DropError(f"批次 {batch} 返回 {result.get('state')}，请查看手机")
+    if index.isdigit() and (len(result['selected']) != 1 or
+                            Path(result['selected'][0]).stem != index.zfill(4)):
+        raise DropError('回执序号不一致')
+    if paths and (result['total'] != len(paths) or result['bytes'] !=
+                  ([sizes[int(index)-1]] if index.isdigit() else sizes)):
+        raise DropError('回执数量或文件大小不一致')
+    if index == 'discard' and current.exists() and current.read_text().strip() == batch:
+        current.unlink()
+    return {**result, **extra, 'elapsed_seconds': round(time.monotonic()-t0, 3)}
+
+
+def main():
+    args = parse()
+    HOME.mkdir(exist_ok=True, parents=True, mode=0o700)
+    with (HOME / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = execute(args)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+        return
+    states = {'ready':'已送达，等待选择', 'presented':'已打开分享面板', 'discarded':'已清除',
+              'installed':'直送已安装', 'dismissed':'分享面板已关闭', 'activity_finished':'分享操作已结束，请检查目标应用'}
+    print(states.get(result['state'], result['state']))
+    if 'elapsed_seconds' in result:
+        print(f"用时 {result['elapsed_seconds']:.2f} 秒")
+    if result.get('verified'):
+        print('已读回核对，文件一致')
+    if 'batch' in result:
+        print('批次', result['batch'])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (DropError, OSError, ValueError, KeyError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

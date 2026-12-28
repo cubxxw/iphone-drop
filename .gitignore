@@ -1,0 +1,11 @@
+.DS_Store
+.build/
+*.xcodeproj/
+*.xcuserstate
+*.mobileprovision
+*.p12
+*.xcarchive
+*.ipa
+__pycache__/
+.venv/
+dist/
