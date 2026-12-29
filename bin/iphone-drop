@@ -52,6 +52,46 @@ def validate(paths, index):
             raise DropError('请提供有效的 PNG、JPEG、HEIC、GIF、MOV、MP4 或 PDF 文件')
 
 
+def doctor():
+    """只检查构建条件和配对信息，不启动、签名或安装应用。"""
+    checks = []
+
+    def check(name, ok, hint):
+        checks.append({'name': name, 'ok': bool(ok), 'hint': '' if ok else hint})
+
+    check('Python ≥ 3.9', sys.version_info >= (3, 9), '请安装 Python 3.9 或更新版本')
+    check('XcodeGen', shutil.which('xcodegen'), '运行 brew install xcodegen')
+    sdk = bool(shutil.which('xcrun')) and subprocess.run(
+        ['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], capture_output=True).returncode == 0
+    check('iOS SDK', sdk, '选择完整的 Xcode，可在当前终端设置 DEVELOPER_DIR')
+    try:
+        devices = xcode('list', 'devices')['devices']
+    except (DropError, OSError, KeyError, ValueError):
+        check('devicectl', False, '请在 Xcode 中完成首次启动，再运行 xcrun devicectl list devices')
+    else:
+        check('devicectl', True, '')
+        explicit = os.getenv('IPHONE_DROP_DEVICE')
+        if explicit:
+            devices = [d for d in devices if explicit in (d.get('identifier'),
+                       d.get('hardwareProperties', {}).get('udid'), d.get('deviceProperties', {}).get('name'))]
+        phones = [d for d in devices if d.get('hardwareProperties', {}).get('deviceType') == 'iPhone'
+                  and d.get('connectionProperties', {}).get('pairingState') == 'paired'
+                  and (explicit or d['connectionProperties'].get('transportType') == 'wired')]
+        hint = ('有多台设备，请用 IPHONE_DROP_DEVICE 指定一台' if len(phones)>1
+                else '确认指定的 iPhone 已配对' if explicit else '请用 USB 连接、解锁并信任此 Mac')
+        check('配对的测试机', len(phones) == 1, hint)
+        if len(phones) == 1:
+            mode = phones[0].get('deviceProperties', {}).get('developerModeStatus')
+            check('开发者模式', mode == 'enabled', '在设置 → 隐私与安全性中确认开发者模式')
+    return {'state': 'checked', 'ok': all(c['ok'] for c in checks), 'checks': checks}
+
+
+def plan(paths):
+    entries = [{'index': n, 'name': path.name, 'bytes': path.stat().st_size}
+               for n, path in enumerate(paths, 1)]
+    return {'state': 'planned', 'total': len(entries), 'files': entries}
+
+
 def stage(paths, folder):
     folder.mkdir()
     for n, src in enumerate(paths, 1):
@@ -115,6 +155,9 @@ def parse():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='只向标准输出写入 JSON')
     sub = parser.add_subparsers(dest='action', required=True)
+    sub.add_parser('doctor', help='检查开发环境和设备配对，不安装应用')
+    preview = sub.add_parser('plan', help='在本机预览文件顺序，不连接手机')
+    preview.add_argument('paths', type=Path, nargs='+', metavar='文件')
     send = sub.add_parser('send', help='传入本地文件，默认分享整组')
     send.add_argument('paths', type=Path, nargs='+', metavar='文件')
     send.add_argument('--show', default='all', help='all、list 或序号')
@@ -200,6 +243,25 @@ def execute(args):
 
 def main():
     args = parse()
+    if args.action in ('doctor', 'plan'):
+        if args.action == 'doctor':
+            result = doctor()
+        else:
+            validate(args.paths, 'list')
+            result = plan(args.paths)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        elif args.action == 'doctor':
+            for c in result['checks']:
+                print('✓' if c['ok'] else '×', c['name'], c['hint'])
+            print('未检查签名和屏幕锁。')
+        else:
+            for item in result['files']:
+                print(f"{item['index']:02d}  {item['name']}  {item['bytes']:,} 字节")
+            print(f"共 {result['total']} 项，只在 Mac 预览。")
+        if result.get('ok') is False:
+            sys.exit(1)
+        return
     HOME.mkdir(exist_ok=True, parents=True, mode=0o700)
     with (HOME / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

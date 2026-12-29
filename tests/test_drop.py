@@ -94,3 +94,24 @@ class Tests(unittest.TestCase):
             with self.assertRaises(drop.DropError):
                 drop.execute(drop.parse())
             present.assert_not_called()
+
+    def test_plan_is_local_and_preserves_repeats(self):
+        files = self.files + self.files[:1]
+        with patch.object(drop, 'xcode', side_effect=AssertionError):
+            result = drop.plan(files)
+        self.assertEqual([f['index'] for f in result['files']], [1,2,3])
+        self.assertEqual([f['name'] for f in result['files']], [p.name for p in files])
+        self.assertNotIn(str(self.base), json.dumps(result))
+
+    def test_diagnostics_redact_identifiers(self):
+        device = dict(identifier='private-phone', hardwareProperties=dict(deviceType='iPhone'),
+                      connectionProperties=dict(transportType='wired', pairingState='paired'),
+                      deviceProperties=dict(developerModeStatus='enabled'))
+        with patch.dict(drop.os.environ, {}, clear=True), patch.object(drop.shutil,'which',return_value=True), \
+             patch.object(drop.subprocess,'run') as proc, patch.object(drop,'xcode') as xc:
+            proc.return_value.returncode=0
+            for n in [0,1,2]:
+                xc.return_value = dict(devices=[device]*n)
+                result = drop.doctor()
+                self.assertEqual(result['ok'], n==1)
+                self.assertNotIn('private-phone', json.dumps(result))

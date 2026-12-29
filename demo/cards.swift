@@ -14,7 +14,13 @@ let palettes = [
     ["134C82","80B6DB","FFFFFF","5484C6","244390","0C2047"]]
 let names = ["破晓","浅湾","金砂","暮色","林海","晴空","日落","潮汐","余温","夜航","山风","远岛"]
 let dest = URL(fileURLWithPath: CommandLine.arguments.dropFirst().first ?? "cards")
-try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+// 创建单独目录，失败时绝不向已有目录写入。
+do {
+    try FileManager.default.createDirectory(at: dest, withIntermediateDirectories: false)
+} catch {
+    FileHandle.standardError.write(Data("不能创建测试目录。请提供尚不存在的目录，例如 swift demo/cards.swift cards-2。\n".utf8))
+    exit(1)
+}
 for i in 0..<12 {
     autoreleasepool {
         let image = NSBitmapImageRep(bitmapDataPlanes:nil, pixelsWide:1200, pixelsHigh:1600,
@@ -51,6 +57,6 @@ for i in 0..<12 {
         label(names[i],71,90,126,.semibold)
         label("\(id)   /   12",906,108,45,.medium)
         NSGraphicsContext.restoreGraphicsState()
-        try! image.representation(using:.png,properties:[:])!.write(to:dest.appendingPathComponent(id+".png"))
+        try! image.representation(using:.png,properties:[:])!.write(to:dest.appendingPathComponent(id+".png"), options: .withoutOverwriting)
     }
 }
