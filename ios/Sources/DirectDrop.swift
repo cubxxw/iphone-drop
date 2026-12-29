@@ -23,6 +23,7 @@ final class Inbox: UITableViewController {
     private var started = false
     private var batch = ""
     private var request = ""
+    private var initialReceiptWritten = false
     private let formats = Set(["png","jpg","jpeg","heic","gif","mov","mp4","pdf"])
     private lazy var shareButton = UIBarButtonItem(title: "分享全部", style: .plain,
                                                   target: self, action: #selector(shareAll))
@@ -73,13 +74,26 @@ final class Inbox: UITableViewController {
                     && formats.contains(url.pathExtension.lowercased())
             }.sorted { $0.lastPathComponent.compare($1.lastPathComponent,options:.numeric) == .orderedAscending }
             guard !files.isEmpty else { report("empty", [], "这一批没有可分享的文件"); return }
+            // 缺件时不能把后一项当成前一项分享。
+            guard files.enumerated().allSatisfy({ offset, file in
+                file.deletingPathExtension().lastPathComponent == String(format: "%04d", offset + 1)
+            }) else { report("incomplete", [], "编号不连续，请检查文件"); return }
             tableView.reloadData()
             shareButton.isEnabled = true
             note.text = "已收到 \(files.count) 个文件，轻点单项分享"
             if choice == "all" { shareAll() }
             else if choice == "list" { report("ready", files, note.text ?? "") }
-            else if let n = Int(choice), n > 0, n <= files.count { share([files[n - 1]]) }
-            else { report("invalid_index", [], "找不到这一项") }
+            else {
+                let parts = choice.split(separator: ",", omittingEmptySubsequences: false)
+                let numbers = parts.compactMap { Int($0) }
+                guard !numbers.isEmpty, numbers.map(String.init).joined(separator: ",") == choice,
+                      Set(numbers).count == numbers.count,
+                      numbers.allSatisfy({ $0 > 0 && $0 <= files.count }) else {
+                    report("invalid_index", [], "检查序号是否重复或越界")
+                    return
+                }
+                share(numbers.map { files[$0 - 1] })
+            }
         } catch { report("unavailable", [], "这批文件不可用，请检查批次编号") }
     }
 
@@ -92,8 +106,15 @@ final class Inbox: UITableViewController {
             "bytes": urls.map { (try? $0.resourceValues(forKeys:[.fileSizeKey]).fileSize) ?? 0 }
         ]
         do {
-            try JSONSerialization.data(withJSONObject: receipt)
-                .write(to: documents.appending(path: "receipt.json"), options: .atomic)
+            let data = try JSONSerialization.data(withJSONObject: receipt)
+            // 一次启动只保存一份初始结果。手动分享和收起面板只更新即时状态。
+            if !initialReceiptWritten && state != "discarded" && state != "unavailable" {
+                let folder = documents.appending(path: batch, directoryHint: .isDirectory)
+                let record = folder.appending(path: request + ".json")
+                try data.write(to: record, options: .withoutOverwriting)
+                initialReceiptWritten = true
+            }
+            try data.write(to: documents.appending(path: "receipt.json"), options: .atomic)
         } catch { note.text = "回执写入失败" }
     }
 

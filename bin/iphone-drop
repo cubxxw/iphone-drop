@@ -20,14 +20,23 @@ FORMATS = {'png', 'jpg', 'jpeg', 'heic', 'gif', 'mov', 'mp4', 'pdf'}
 
 
 class DropError(RuntimeError):
-    pass
+    def __init__(self, message, **details):
+        super().__init__(message)
+        self.details = details
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        if '--json' in sys.argv[1:]:
+            raise DropError('参数无效，运行 --help 查看用法')
+        super().error(message)
 
 
 def xcode(*args):
     p = subprocess.run(['xcrun', 'devicectl', *args, '--quiet', '--json-output', '-'],
                        capture_output=True, text=True)
     if p.returncode:
-        raise DropError(p.stderr.strip()[:600] or '设备命令失败，请检查配对、解锁和开发者模式')
+        raise DropError('设备命令失败，请检查配对、解锁和开发者模式')
     return json.loads(p.stdout)['result']
 
 
@@ -42,11 +51,21 @@ def choose(devices, explicit):
     return wired[0]
 
 
-def validate(paths, index):
-    if index not in ('all', 'list') and not re.fullmatch('[1-9][0-9]*', index):
-        raise DropError('请选择 all、list 或从 1 开始的序号')
-    if paths and index.isdigit() and int(index) > len(paths):
+def selection(index, total=None):
+    if index in ('all', 'list'):
+        return list(range(1, total + 1)) if total is not None else []
+    if not re.fullmatch('[1-9][0-9]*(,[1-9][0-9]*)*', index):
+        raise DropError('请选择 all、list 或从 1 开始的序号，例如 7,2,11')
+    numbers = [int(n) for n in index.split(',')]
+    if len(set(numbers)) != len(numbers):
+        raise DropError('同一项只能选一次')
+    if total is not None and max(numbers) > total:
         raise DropError('序号超出本次文件数量')
+    return numbers
+
+
+def validate(paths, index):
+    selection(index, len(paths) if paths else None)
     for p in paths:
         if not p.is_file() or not p.stat().st_size or p.suffix.lower()[1:] not in FORMATS:
             raise DropError('请提供有效的 PNG、JPEG、HEIC、GIF、MOV、MP4 或 PDF 文件')
@@ -86,10 +105,10 @@ def doctor():
     return {'state': 'checked', 'ok': all(c['ok'] for c in checks), 'checks': checks}
 
 
-def plan(paths):
+def plan(paths, index="list"):
     entries = [{'index': n, 'name': path.name, 'bytes': path.stat().st_size}
                for n, path in enumerate(paths, 1)]
-    return {'state': 'planned', 'total': len(entries), 'files': entries}
+    return {'state': 'planned', 'total': len(entries), 'files': entries, 'order': selection(index, len(paths))}
 
 
 def stage(paths, folder):
@@ -124,48 +143,58 @@ class Phone:
         return xcode('device', 'copy', direction, '--device', self.device, *self.domain,
                      '--source', str(src), '--destination', str(dest))
 
-    def receipt(self):
+    def receipt(self, batch=None, rid=None):
+        source = f'Documents/{batch}/{rid}.json' if rid else 'Documents/receipt.json'
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp) / 'receipt.json'
-            self.copy('from', 'Documents/receipt.json', file)
-            return json.loads(file.read_text())
+            self.copy('from', source, file)
+            result = json.loads(file.read_text())
+            if not isinstance(result, dict) or 'state' not in result or (rid and not matches(result, batch, rid)):
+                raise DropError('回执与请求不匹配')
+            return result
 
-    def present(self, batch, mode):
-        rid = str(uuid.uuid4())
+    def present(self, batch, mode, rid):
         # -- 后的参数属于直送，不会被 devicectl 当作自身选项。
         p = subprocess.run(['xcrun', 'devicectl', 'device', 'process', 'launch', '--quiet',
                             '--device', self.device, '--terminate-existing', self.bundle,
                             '--', '--set', batch, mode, rid], capture_output=True, text=True)
         if p.returncode:
-            raise DropError(p.stderr.strip()[:600] or '启动失败，请解锁测试机')
+            raise DropError('启动结果未知，请检查手机是否解锁')
         deadline = time.monotonic() + 12
-        last = ''
         while time.monotonic() < deadline:
             try:
                 result = self.receipt()
                 if matches(result, batch, rid):
                     return result
-            except (DropError, OSError, ValueError) as error:
-                last = str(error)
+            except (DropError, OSError, ValueError):
+                pass
             time.sleep(.12)
-        raise DropError(f'未确认结果，请先执行 status，避免重复请求。请求编号 {rid} {last}')
+        raise DropError('未等到对应回执')
+
+
+def uncertain(batch, rid):
+    return DropError(f'未能确认，请先查看手机并运行 iphone-drop status --batch {batch} --request {rid}',
+                     state='uncertain', batch=batch, request=rid)
 
 
 def parse():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = Parser(description=__doc__)
     parser.add_argument('--json', action='store_true', help='只向标准输出写入 JSON')
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('doctor', help='检查开发环境和设备配对，不安装应用')
     preview = sub.add_parser('plan', help='在本机预览文件顺序，不连接手机')
     preview.add_argument('paths', type=Path, nargs='+', metavar='文件')
+    preview.add_argument('--show', default='list', help='预演选取顺序，例如 7,2,11')
     send = sub.add_parser('send', help='传入本地文件，默认分享整组')
     send.add_argument('paths', type=Path, nargs='+', metavar='文件')
-    send.add_argument('--show', default='all', help='all、list 或序号')
+    send.add_argument('--show', default='all', help='all、list 或序号，例如 7,2,11')
     send.add_argument('--verify', action='store_true', help='从手机读回本批次并逐项校验')
     show = sub.add_parser('show', help='重用手机上已有的批次')
-    show.add_argument('index', help='all、list 或序号')
+    show.add_argument('index', help='all、list 或序号，例如 7,2,11')
     show.add_argument('--batch', type=uuid.UUID, help='批次编号')
-    sub.add_parser('status', help='只读最后一次回执')
+    status = sub.add_parser('status', help='查看最新状态，或按批次和请求查启动回执')
+    status.add_argument('--batch', type=uuid.UUID, help='批次编号，与 --request 一起使用')
+    status.add_argument('--request', type=uuid.UUID, help='请求编号，与 --batch 一起使用')
     remove = sub.add_parser('discard', help='只清理指定批次在直送中的副本')
     remove.add_argument('batch', type=uuid.UUID)
     install = sub.add_parser('install', help='安装本地签名构建')
@@ -178,6 +207,8 @@ def execute(args):
     index = getattr(args, 'show', getattr(args, 'index', 'list'))
     paths = [p.resolve() for p in getattr(args, 'paths', [])]
     validate(paths, index)
+    if args.action == 'status' and bool(args.request) != bool(args.batch):
+        raise DropError('查询历史需要同时提供 --batch 与 --request')
     explicit = os.getenv('IPHONE_DROP_DEVICE')
     device = choose([] if explicit else xcode('list', 'devices')['devices'], explicit)
     state = HOME / hashlib.sha256(device.encode()).hexdigest()[:24]
@@ -194,7 +225,14 @@ def execute(args):
     phone = Phone(device, bundle)
     current = state / (bundle + '.current')
     if args.action == 'status':
-        return phone.receipt()
+        if not args.request:
+            return phone.receipt()
+        batch, rid = str(args.batch), str(args.request)
+        try:
+            result = phone.receipt(batch, rid)
+        except (DropError, OSError, ValueError) as exc:
+            raise uncertain(batch, rid) from exc
+        return result
     extra = {}
     if args.action == 'send':
         batch = str(uuid.uuid4())
@@ -216,7 +254,7 @@ def execute(args):
                             raise DropError('文件回读不一致，停止分享')
                     extra['verified'] = True
             except (DropError, OSError) as error:
-                raise DropError(f'批次 {batch} 传输或校验失败。{error}') from error
+                raise DropError(f'批次 {batch} 传输或校验失败，未打开分享面板', batch=batch) from error
         current.write_text(batch)
     elif args.action == 'discard':
         batch, index = str(args.batch), 'discard'
@@ -226,16 +264,23 @@ def execute(args):
         batch = str(uuid.UUID(current.read_text().strip()))
     else:
         raise DropError('请先用 send 发送一批，或用 --batch 指定批次')
-    result = phone.present(batch, index)
+    rid = str(uuid.uuid4())
+    try:
+        result = phone.present(batch, index, rid)
+    except (DropError, OSError, ValueError) as exc:
+        if index == 'discard':
+            raise DropError('清理结果未知，请核对最近一次 status 和手机', state='uncertain',
+                            batch=batch, request=rid) from exc
+        raise uncertain(batch, rid) from exc
     expected = {'discard': 'discarded', 'list': 'ready'}.get(index, 'presented')
     if result.get('state') != expected:
-        raise DropError(f"批次 {batch} 返回 {result.get('state')}，请查看手机")
-    if index.isdigit() and (len(result['selected']) != 1 or
-                            Path(result['selected'][0]).stem != index.zfill(4)):
-        raise DropError('回执序号不一致')
-    if paths and (result['total'] != len(paths) or result['bytes'] !=
-                  ([sizes[int(index)-1]] if index.isdigit() else sizes)):
-        raise DropError('回执数量或文件大小不一致')
+        raise DropError(f"批次 {batch} 返回 {result.get('state')}，请查看手机", batch=batch, request=rid)
+    if index != 'discard':
+        order = selection(index, result['total'])
+        if not order or [Path(p).stem for p in result['selected']] != [f'{i:04d}' for i in order]:
+            raise DropError('回执序号或顺序不一致', batch=batch, request=rid)
+        if paths and (result['total'] != len(paths) or result['bytes'] != [sizes[i-1] for i in order]):
+            raise DropError('回执数量或文件大小不一致', batch=batch, request=rid)
     if index == 'discard' and current.exists() and current.read_text().strip() == batch:
         current.unlink()
     return {**result, **extra, 'elapsed_seconds': round(time.monotonic()-t0, 3)}
@@ -247,8 +292,8 @@ def main():
         if args.action == 'doctor':
             result = doctor()
         else:
-            validate(args.paths, 'list')
-            result = plan(args.paths)
+            validate(args.paths, args.show)
+            result = plan(args.paths, args.show)
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
         elif args.action == 'doctor':
@@ -256,9 +301,10 @@ def main():
                 print('✓' if c['ok'] else '×', c['name'], c['hint'])
             print('未检查签名和屏幕锁。')
         else:
-            for item in result['files']:
+            for n in result['order']:
+                item = result['files'][n-1]
                 print(f"{item['index']:02d}  {item['name']}  {item['bytes']:,} 字节")
-            print(f"共 {result['total']} 项，只在 Mac 预览。")
+            print(f"共 {result['total']} 项，选中 {len(result['order'])} 项，只在 Mac 预览。")
         if result.get('ok') is False:
             sys.exit(1)
         return
@@ -278,11 +324,19 @@ def main():
         print('已读回核对，文件一致')
     if 'batch' in result:
         print('批次', result['batch'])
+    if 'request' in result:
+        print('请求', result['request'])
+    if result.get('selected'):
+        print('文件', ' → '.join(result['selected']))
 
 
 if __name__ == '__main__':
     try:
         main()
-    except (DropError, OSError, ValueError, KeyError) as exc:
-        print(str(exc), file=sys.stderr)
+    except (DropError, OSError, ValueError, KeyError, TypeError) as exc:
+        error = exc if isinstance(exc, DropError) else DropError('无法读写文件或解析设备结果，请检查文件和连接')
+        if '--json' in sys.argv[1:]:
+            print(json.dumps(dict({'state': 'error', 'error': str(error)}, **error.details), ensure_ascii=False))
+        else:
+            print(str(error), file=sys.stderr)
         sys.exit(1)
