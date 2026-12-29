@@ -1,0 +1,25 @@
+name: 报告故障
+description: 安装卡住、图片错序、回执不对或其他异常
+body:
+  - type: markdown
+    attributes:
+      value: "请用编号测试卡举例。不要上传设备编号、团队 ID、账号、私人路径或截图原件。涉及隐私或误发的漏洞请[私下报告](https://github.com/cubxxw/iphone-drop/security/advisories/new)。"
+  - type: textarea
+    id: environment
+    attributes:
+      label: 你用的环境
+      description: 直送版本、macOS、Xcode、iOS 版本和连接方式。离线问题可省略手机信息。
+  - type: textarea
+    id: steps
+    attributes:
+      label: 从哪一步开始不对
+      placeholder: 在新终端运行 doctor 后，配对的测试机一项没有通过。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: 你原本期待什么，实际看到了什么
+      description: 如果是错序，请分别写出命令、回执、接收应用里的编号。删掉私人路径和标识。
+    validations:
+      required: true

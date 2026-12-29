@@ -129,8 +129,12 @@ final class Inbox: UITableViewController {
             let label = error != nil ? "分享失败" : done ? "分享操作已结束，请在目标应用确认" : "已收起分享面板"
             self?.report(state, urls, label)
         }
+        let order = urls.prefix(4).compactMap { url in
+            Int(url.deletingPathExtension().lastPathComponent).map { String(format: "%02d", $0) }
+        }.joined(separator: " → ")
+        let summary = urls.count > 4 ? "\(order) … 共 \(urls.count) 项" : order
         present(panel, animated: true) { [weak self] in
-            self?.report("presented", urls, "已打开 \(urls.count) 项的分享面板")
+            self?.report("presented", urls, "分享顺序   " + summary)
         }
     }
 

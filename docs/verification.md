@@ -12,15 +12,17 @@
 
 单图和整组在不同轮次中验证。演示节选自实际操作，省略了等待和重复尝试，隐藏了分享建议与其他草稿。小红书的收图行为可能随账号、地区或应用版本变化。
 
+[![Mac 发图、iPhone 选图和保存草稿的真机节选](../media/demo.gif)](https://github.com/cubxxw/iphone-drop/releases/download/v0.1.0/iphone-drop.mp4)
+
 ## 复现
 
 ```bash
-swift demo/cards.swift
-iphone-drop --json send --show list --verify cards/*.png
-iphone-drop --json show 7
-# 完成单图操作，离开编辑页，再打开整组
-iphone-drop --json show all
+demo=$(mktemp -d) &&
+  swift demo/cards.swift "$demo/cards" &&
+  iphone-drop --json send --show 7 --verify "$demo"/cards/*.png
 ```
+
+确认成功，完成单图操作并离开编辑页，再单独运行 `iphone-drop --json show all --batch 批次编号`。把最后一个参数替换成上一步的 `batch`。
 
 安装和设备准备见[首页](../README.md)。测试数据由仓库中的 Swift 脚本在 Mac 上生成。使用自己的账号测试前，先确认草稿能否恢复。分享面板回执无法证明内容已进入某个应用。
 
@@ -42,3 +44,12 @@ iphone-drop --json show all
 | 明确指定 A，再选第 7 张 | 1.552 秒，再查三张图的原请求，内容仍然一致 |
 
 这一轮核对到系统面板打开为止。上表的顺序是直送交给 iOS 的顺序，没在小红书里验证这三张图的排列。两次测试的连接方式、校验选项都不同，不能据此比较 USB 和无线谁快。
+
+
+单独运行 [examples/pick.py](../examples/pick.py) 的 `--live` 模式也在这台真机上拿到了三张图的回执。要复现任务交错与超时，去掉 `--live`，即可用模拟数据演练，或查看[对应测试](../tests/test_drop.py)。
+
+## 在手机上看重排顺序
+
+下图来自 iOS 27.2 模拟器。上方的「分享顺序」由直送显示，下方系统面板显示接收了 3 张图片。背景列表仍按原始文件顺序排列。模拟器验证的是界面，真机传输和计时见上表。
+
+<img src="../media/order-simulator.png" width="330" alt="iOS 模拟器的直送显示分享顺序 07、02、11，下方系统面板显示 3 张图片">

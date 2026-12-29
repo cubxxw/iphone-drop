@@ -1,0 +1,15 @@
+name: 建议一种用法
+description: 讲讲你把素材送到测试机时，哪一步还得自己来
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 你要完成什么，今天怎么做
+      placeholder: 我每次都要把同一组素材交给两个应用，对比它们收到的顺序。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 做完后，怎样确认结果是对的
+      description: 可以只写预期看到的画面或回执。请隐去账号、设备信息和个人资料。
